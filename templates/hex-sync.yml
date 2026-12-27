@@ -1,0 +1,22 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync:
+    uses: pocket-distro/ops/.github/workflows/reusable-sync-upstream.yml@main
+    with:
+      upstream_repo: anomalyco/hex
+      upstream_branch: dev
+      fork_branch: feat/shared-speech
+      build_cmd: cargo check --locked
+      test_cmd: cargo test --lib shared_speech
+      test_runner: macos-15

@@ -1,0 +1,22 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync:
+    uses: pocket-distro/ops/.github/workflows/reusable-sync-upstream.yml@main
+    with:
+      upstream_repo: janhq/jan
+      upstream_branch: main
+      fork_branch: main
+      build_cmd: "" # Set adapter build command once pocket-distro patch lands
+      test_cmd: ""  # Set adapter test command once pocket-distro patch lands
+      test_runner: macos-15

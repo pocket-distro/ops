@@ -1,0 +1,129 @@
+name: Reusable Cross-App Regression Matrix
+
+on:
+  workflow_call:
+    inputs:
+      apps_json:
+        description: "JSON array of downstream app objects: {name, repo, ref, kind, runner, check_cmd}"
+        required: false
+        type: string
+        default: '[{"name":"hex","repo":"pocket-distro/hex","ref":"feat/shared-speech","kind":"rust","runner":"macos-15","check_cmd":"cargo check --locked && cargo test --lib shared_speech"},{"name":"skyfall","repo":"pocket-distro/skyfall","ref":"feat/shared-speech","kind":"swift","runner":"macos-15","check_cmd":"cd swift && swift build && swift test --filter SharedSpeechTests"}]'
+      core_runner:
+        description: "Runner for lms-core contract tests"
+        required: false
+        type: string
+        default: macos-15
+      rust_test_cmd:
+        description: "Command to run lms-core Rust workspace tests"
+        required: false
+        type: string
+        default: cargo test --workspace --locked
+      swift_test_cmd:
+        description: "Command to run lms-core Swift package tests"
+        required: false
+        type: string
+        default: swift test
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regression-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-rust:
+    name: lms-core (Rust workspace)
+    runs-on: ${{ inputs.core_runner }}
+    steps:
+      - name: Checkout candidate lms-core
+        uses: actions/checkout@v4
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust workspace tests
+        env:
+          RUST_TEST_CMD: ${{ inputs.rust_test_cmd }}
+        run: bash -euo pipefail -c "$RUST_TEST_CMD"
+
+  core-swift:
+    name: lms-core (Swift package)
+    runs-on: ${{ inputs.core_runner }}
+    steps:
+      - name: Checkout candidate lms-core
+        uses: actions/checkout@v4
+
+      - name: Run Swift tests
+        env:
+          SWIFT_TEST_CMD: ${{ inputs.swift_test_cmd }}
+        run: bash -euo pipefail -c "$SWIFT_TEST_CMD"
+
+  downstream-matrix:
+    name: Downstream (${{ matrix.app.name }})
+    needs: [core-rust, core-swift]
+    if: always() && needs.core-rust.result == 'success' && needs.core-swift.result == 'success'
+    runs-on: ${{ matrix.app.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJson(inputs.apps_json) }}
+    steps:
+      - name: Checkout candidate lms-core
+        uses: actions/checkout@v4
+        with:
+          path: lms-core
+
+      - name: Checkout downstream app (${{ matrix.app.name }})
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.app.repo }}
+          ref: ${{ matrix.app.ref }}
+          path: app
+
+      - name: Cache Rust build artifacts
+        if: matrix.app.kind == 'rust'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Override pinned lms-core SHA to candidate commit
+        working-directory: app
+        env:
+          APP_KIND: ${{ matrix.app.kind }}
+        run: |
+          set -euo pipefail
+          if [ "$APP_KIND" = "rust" ]; then
+            printf '\n[patch."https://github.com/pocket-distro/lms-core"]\nmodel-client = { path = "../lms-core/crates/client" }\n' >> Cargo.toml
+            cargo update -p model-client
+          elif [ "$APP_KIND" = "swift" ]; then
+            python3 - <<'PY'
+          import pathlib, re
+
+          p = pathlib.Path("swift/Package.swift")
+          if not p.exists():
+              p = pathlib.Path("Package.swift")
+              rel = "../lms-core"
+          else:
+              rel = "../../lms-core"
+
+          text = p.read_text()
+          updated, count = re.subn(
+              r'\.package\(url:\s*"https://github\.com/pocket-distro/lms-core",\s*revision:\s*"[^"]+"\)',
+              f'.package(path: "{rel}")',
+              text,
+          )
+          if count == 0:
+              raise SystemExit(f"Could not find pinned pocket-distro/lms-core revision in {p}")
+          p.write_text(updated)
+          print(f"Overrode {count} lms-core pin(s) in {p} -> {rel}")
+          PY
+          else
+            echo "No automatic lms-core override configured for kind='$APP_KIND'."
+          fi
+
+      - name: Run downstream adapter build & tests
+        working-directory: app
+        env:
+          CHECK_CMD: ${{ matrix.app.check_cmd }}
+        run: bash -euo pipefail -c "$CHECK_CMD"

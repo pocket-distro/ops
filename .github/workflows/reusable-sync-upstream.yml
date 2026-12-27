@@ -1,0 +1,295 @@
+name: Reusable Upstream Sync
+
+on:
+  workflow_call:
+    inputs:
+      upstream_repo:
+        description: "Upstream GitHub repository (owner/repo or full https URL)"
+        required: true
+        type: string
+      upstream_branch:
+        description: "Upstream branch to track (e.g. dev, main)"
+        required: false
+        type: string
+        default: main
+      fork_branch:
+        description: "Target integration branch in the fork (never force-pushed)"
+        required: false
+        type: string
+        default: main
+      mirror_branch:
+        description: "Fast-forward-only mirror branch of upstream"
+        required: false
+        type: string
+        default: upstream-main
+      build_cmd:
+        description: "Build command to run on the rebased staging branch"
+        required: false
+        type: string
+        default: ""
+      test_cmd:
+        description: "Test command to run on the rebased staging branch"
+        required: false
+        type: string
+        default: ""
+      test_runner:
+        description: "GitHub-hosted runner for build and tests"
+        required: false
+        type: string
+        default: macos-15
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-${{ github.repository }}-${{ inputs.fork_branch }}
+  cancel-in-progress: false
+
+jobs:
+  check-and-rebase:
+    name: Check drift & rebase
+    runs-on: ubuntu-latest
+    outputs:
+      has_updates: ${{ steps.fetch.outputs.has_updates }}
+      rebase_ok: ${{ steps.rebase.outputs.rebase_ok }}
+      upstream_sha: ${{ steps.fetch.outputs.upstream_sha }}
+      short_sha: ${{ steps.fetch.outputs.short_sha }}
+      staging_branch: ${{ steps.rebase.outputs.staging_branch }}
+    steps:
+      - name: Checkout fork (full history for rebase)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name "pocket-distro-bot"
+          git config user.email "bot@pocket-distro.local"
+
+      - name: Fetch upstream and check for drift
+        id: fetch
+        env:
+          INPUT_UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+          INPUT_UPSTREAM_BRANCH: ${{ inputs.upstream_branch }}
+          INPUT_MIRROR_BRANCH: ${{ inputs.mirror_branch }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_UPSTREAM_REPO" in
+            https://*|http://*|git@*)
+              UPSTREAM_URL="$INPUT_UPSTREAM_REPO"
+              ;;
+            *)
+              UPSTREAM_URL="https://github.com/${INPUT_UPSTREAM_REPO}.git"
+              ;;
+          esac
+
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "$INPUT_UPSTREAM_BRANCH"
+          UPSTREAM_SHA=$(git rev-parse "upstream/$INPUT_UPSTREAM_BRANCH")
+          SHORT_SHA="${UPSTREAM_SHA:0:7}"
+
+          if git ls-remote --exit-code --heads origin "$INPUT_MIRROR_BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$INPUT_MIRROR_BRANCH"
+            OLD_SHA=$(git rev-parse "origin/$INPUT_MIRROR_BRANCH")
+          else
+            OLD_SHA=""
+          fi
+
+          {
+            echo "upstream_sha=$UPSTREAM_SHA"
+            echo "short_sha=$SHORT_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$UPSTREAM_SHA" = "$OLD_SHA" ]; then
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+            echo "No new upstream commits ($SHORT_SHA)."
+            exit 0
+          fi
+
+          echo "has_updates=true" >> "$GITHUB_OUTPUT"
+          echo "Upstream moved: ${OLD_SHA:-<none>} -> $UPSTREAM_SHA"
+
+      - name: Attempt clean rebase onto staging branch
+        id: rebase
+        if: steps.fetch.outputs.has_updates == 'true'
+        env:
+          INPUT_UPSTREAM_BRANCH: ${{ inputs.upstream_branch }}
+          INPUT_FORK_BRANCH: ${{ inputs.fork_branch }}
+          INPUT_MIRROR_BRANCH: ${{ inputs.mirror_branch }}
+          SHORT_SHA: ${{ steps.fetch.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          STAGING="sync/upstream-${SHORT_SHA}"
+          echo "staging_branch=$STAGING" >> "$GITHUB_OUTPUT"
+
+          # Verify target branch exists in origin
+          git fetch origin "$INPUT_FORK_BRANCH"
+
+          # Update mirror branch (fast-forward only from upstream)
+          git checkout -B "$INPUT_MIRROR_BRANCH" "upstream/$INPUT_UPSTREAM_BRANCH"
+          git push origin "$INPUT_MIRROR_BRANCH"
+
+          # Create ephemeral staging branch from fork's target branch (never force-push fork_branch)
+          git checkout -B "$STAGING" "origin/$INPUT_FORK_BRANCH"
+
+          # Capture incoming upstream commits for PR/issue summary
+          git log --oneline -n 30 "origin/$INPUT_FORK_BRANCH..$INPUT_MIRROR_BRANCH" > /tmp/upstream-commits.txt || true
+
+          if git rebase "$INPUT_MIRROR_BRANCH"; then
+            echo "rebase_ok=true" >> "$GITHUB_OUTPUT"
+            git push --force-with-lease origin "$STAGING"
+            echo "Clean rebase succeeded on $STAGING."
+          else
+            echo "rebase_ok=false" >> "$GITHUB_OUTPUT"
+            git diff --name-only --diff-filter=U > /tmp/conflict-files.txt || true
+            git rebase --abort
+            echo "Rebase conflicted in:"
+            cat /tmp/conflict-files.txt
+          fi
+
+      - name: Report conflicts (deduplicated issue, no force-push)
+        if: steps.fetch.outputs.has_updates == 'true' && steps.rebase.outputs.rebase_ok == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_UPSTREAM_BRANCH: ${{ inputs.upstream_branch }}
+          INPUT_FORK_BRANCH: ${{ inputs.fork_branch }}
+          INPUT_MIRROR_BRANCH: ${{ inputs.mirror_branch }}
+          SHORT_SHA: ${{ steps.fetch.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          gh label create "upstream-sync" --color "0E8A16" --description "Automated upstream sync" --force || true
+          gh label create "conflict" --color "D93F0B" --description "Rebase conflict requiring manual resolution" --force || true
+
+          if [ -s /tmp/conflict-files.txt ]; then
+            CONFLICTS=$(sed 's/^/- `/' /tmp/conflict-files.txt | sed 's/$/`/')
+          else
+            CONFLICTS="- *(unable to enumerate conflicted files; check workflow logs)*"
+          fi
+          COMMITS=$(head -n 20 /tmp/upstream-commits.txt || true)
+          TITLE="Upstream sync conflict: ${INPUT_UPSTREAM_BRANCH} @ ${SHORT_SHA}"
+
+          BODY=$(cat <<EOF
+          Automated rebase of \`${INPUT_FORK_BRANCH}\` onto \`${INPUT_UPSTREAM_BRANCH}\` (\`${SHORT_SHA}\`) hit merge conflicts.
+          \`${INPUT_FORK_BRANCH}\` was **not** modified or force-pushed.
+
+          ### Conflicting Files
+          ${CONFLICTS}
+
+          ### Resolve Locally
+          \`\`\`bash
+          git fetch origin ${INPUT_MIRROR_BRANCH} ${INPUT_FORK_BRANCH}
+          git checkout -B sync/upstream-${SHORT_SHA} origin/${INPUT_FORK_BRANCH}
+          git rebase origin/${INPUT_MIRROR_BRANCH}
+          # resolve the files listed above, then:
+          git rebase --continue
+          git push --force-with-lease origin sync/upstream-${SHORT_SHA}
+          gh pr create --base ${INPUT_FORK_BRANCH} --head sync/upstream-${SHORT_SHA} --title "chore: sync upstream ${INPUT_UPSTREAM_BRANCH} @ ${SHORT_SHA}"
+          \`\`\`
+
+          ### Recent Upstream Commits (top 20)
+          \`\`\`text
+          ${COMMITS}
+          \`\`\`
+          EOF
+          )
+
+          EXISTING=$(gh issue list --state open --search "\"${TITLE}\" in:title" --json number -q '.[0].number')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --label "upstream-sync,conflict" --body "$BODY"
+          fi
+
+      - name: Upload upstream commit summary
+        if: steps.fetch.outputs.has_updates == 'true' && steps.rebase.outputs.rebase_ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-commits
+          path: /tmp/upstream-commits.txt
+
+  build-and-test:
+    name: Build & test (${{ inputs.test_runner }})
+    needs: check-and-rebase
+    if: needs.check-and-rebase.outputs.has_updates == 'true' && needs.check-and-rebase.outputs.rebase_ok == 'true' && (inputs.build_cmd != '' || inputs.test_cmd != '')
+    runs-on: ${{ inputs.test_runner }}
+    steps:
+      - name: Checkout rebased staging branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-and-rebase.outputs.staging_branch }}
+
+      - name: Cache Rust build artifacts
+        if: hashFiles('Cargo.toml') != ''
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run build command
+        if: inputs.build_cmd != ''
+        env:
+          BUILD_CMD: ${{ inputs.build_cmd }}
+        run: bash -euo pipefail -c "$BUILD_CMD"
+
+      - name: Run test command
+        if: inputs.test_cmd != ''
+        env:
+          TEST_CMD: ${{ inputs.test_cmd }}
+        run: bash -euo pipefail -c "$TEST_CMD"
+
+  open-sync-pr:
+    name: Open or update sync PR
+    needs: [check-and-rebase, build-and-test]
+    if: always() && needs.check-and-rebase.outputs.rebase_ok == 'true'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_UPSTREAM_BRANCH: ${{ inputs.upstream_branch }}
+      INPUT_FORK_BRANCH: ${{ inputs.fork_branch }}
+      STAGING: ${{ needs.check-and-rebase.outputs.staging_branch }}
+      SHORT_SHA: ${{ needs.check-and-rebase.outputs.short_sha }}
+      BUILD_RESULT: ${{ needs.build-and-test.result }}
+    steps:
+      - name: Download upstream commit summary
+        uses: actions/download-artifact@v4
+        with:
+          name: upstream-commits
+          path: /tmp
+
+      - name: Open or update summary PR
+        run: |
+          set -euo pipefail
+          gh label create "upstream-sync" --color "0E8A16" --description "Automated upstream sync" --force || true
+          gh label create "needs-fix" --color "B60205" --description "CI failed after clean rebase" --force || true
+
+          COMMITS=$(head -n 30 /tmp/upstream-commits.txt || true)
+          if [ "$BUILD_RESULT" = "success" ] || [ "$BUILD_RESULT" = "skipped" ]; then
+            LABELS="upstream-sync"
+          else
+            LABELS="upstream-sync,needs-fix"
+          fi
+
+          BODY=$(cat <<EOF
+          Automated upstream sync onto \`${INPUT_UPSTREAM_BRANCH}\` (\`${SHORT_SHA}\`).
+          Rebase succeeded cleanly onto \`${STAGING}\`. \`${INPUT_FORK_BRANCH}\` was **not** force-pushed.
+
+          - Build & tests: **${BUILD_RESULT}**
+
+          ### Upstream Commits (top 30)
+          \`\`\`text
+          ${COMMITS}
+          \`\`\`
+          EOF
+          )
+
+          EXISTING=$(gh pr list --state open --head "$STAGING" --json number -q '.[0].number')
+          if [ -n "$EXISTING" ]; then
+            gh pr edit "$EXISTING" --title "chore: sync upstream ${INPUT_UPSTREAM_BRANCH} @ ${SHORT_SHA} (${BUILD_RESULT})" --body "$BODY"
+          else
+            gh pr create \
+              --base "$INPUT_FORK_BRANCH" \
+              --head "$STAGING" \
+              --title "chore: sync upstream ${INPUT_UPSTREAM_BRANCH} @ ${SHORT_SHA} (${BUILD_RESULT})" \
+              --label "$LABELS" \
+              --body "$BODY"
+          fi

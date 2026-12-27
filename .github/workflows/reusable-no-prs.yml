@@ -1,0 +1,85 @@
+name: Reusable Early-Foundation PR Guard
+
+on:
+  workflow_call:
+    inputs:
+      docs_url:
+        description: "Homepage/docs URL referenced in the polite message"
+        required: false
+        type: string
+        default: https://pocket.dhruvbhavsar.in
+      contributing_url:
+        description: "Contributing guide URL referenced in the polite message"
+        required: false
+        type: string
+        default: https://github.com/pocket-distro/.github/blob/main/CONTRIBUTING.md
+      close_pr:
+        description: "Close external PRs after posting the notice (false = comment only)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  pull-requests: write
+
+jobs:
+  guard:
+    name: Early-foundation PR notice
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'pull_request_target' || github.event_name == 'pull_request'
+    steps:
+      - name: Skip automated sync/bump and bot PRs
+        id: check
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          AUTHOR_ASSOC: ${{ github.event.pull_request.author_association }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          case "$AUTHOR" in
+            *\[bot\]|pocket-distro-bot)
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          case "$AUTHOR_ASSOC" in
+            OWNER|MEMBER|COLLABORATOR)
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          case "$HEAD_REF" in
+            sync/upstream-*|bump/lms-core-*)
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Post polite early-foundation notice
+        if: steps.check.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DOCS_URL: ${{ inputs.docs_url }}
+          CONTRIBUTING_URL: ${{ inputs.contributing_url }}
+          CLOSE_PR: ${{ inputs.close_pr }}
+        run: |
+          set -euo pipefail
+          BODY=$(cat <<EOF
+          Thank you for your interest in **pocket-distro**!
+
+          This project is currently in an **early foundation** stage while we stabilize the \`lms-core\` architecture, shared model store layout, and initial before/after benchmarks. To avoid wasting your time on fast-moving breaking changes, **we are not accepting external pull requests just yet**.
+
+          - Docs & progress: ${DOCS_URL}
+          - Contribution status: ${CONTRIBUTING_URL}
+
+          We look forward to opening up contributions once the core interfaces settle.
+          EOF
+          )
+
+          gh pr comment "$PR_NUMBER" --body "$BODY"
+          if [ "$CLOSE_PR" = "true" ]; then
+            gh pr close "$PR_NUMBER"
+          fi

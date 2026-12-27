@@ -1,0 +1,22 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync:
+    uses: pocket-distro/ops/.github/workflows/reusable-sync-upstream.yml@main
+    with:
+      upstream_repo: PycKamil/skyfall
+      upstream_branch: main
+      fork_branch: feat/shared-speech
+      build_cmd: cd swift && swift build
+      test_cmd: cd swift && swift test --filter SharedSpeechTests
+      test_runner: macos-15

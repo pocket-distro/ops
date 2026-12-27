@@ -1,0 +1,19 @@
+name: Cross-App Regression Matrix
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    uses: pocket-distro/ops/.github/workflows/reusable-regression-matrix.yml@main
+    with:
+      core_runner: macos-15
+      rust_test_cmd: cargo test --workspace --locked
+      swift_test_cmd: swift test
