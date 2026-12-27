@@ -1,0 +1,25 @@
+name: Release LMS Studio
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (defaults to ref name)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: pocket-distro/ops/.github/workflows/reusable-release-macos.yml@main
+    with:
+      app_name: "LMS Studio"
+      build_cmd: "./scripts/package-dmg.sh \"$RELEASE_TAG\""
+      artifact_path: "dist/LMS-Studio-*.dmg"
+      tag: ${{ inputs.tag || github.ref_name }}

@@ -1,0 +1,133 @@
+name: Reusable macOS Release
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: "Human-readable application name for release title and logs"
+        required: true
+        type: string
+      build_cmd:
+        description: "Shell command to build and package the macOS release artifact"
+        required: true
+        type: string
+      artifact_path:
+        description: "Path or shell glob to the release artifact (e.g. dist/*.dmg or dist/*.tar.gz)"
+        required: true
+        type: string
+      tag:
+        description: "Git tag for the release (defaults to github.ref_name)"
+        required: false
+        type: string
+        default: ""
+      runner:
+        description: "GitHub Actions runner label"
+        required: false
+        type: string
+        default: macos-15
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.repository }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Release ${{ inputs.app_name }} (macOS arm64)
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [ -z "$TAG" ]; then
+            echo "::error::Could not resolve release tag." >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $TAG"
+
+      - name: Build and package artifact
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          BUILD_CMD: ${{ inputs.build_cmd }}
+        run: bash -euo pipefail -c "$BUILD_CMD"
+
+      - name: Generate SHA256SUMS.txt and collect assets
+        id: assets
+        env:
+          ARTIFACT_PATTERN: ${{ inputs.artifact_path }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          # shellcheck disable=SC2206
+          MATCHES=( $ARTIFACT_PATTERN )
+          if [ "${#MATCHES[@]}" -eq 0 ]; then
+            echo "::error::No artifacts matched pattern: $ARTIFACT_PATTERN" >&2
+            exit 1
+          fi
+
+          STAGE_DIR="${RUNNER_TEMP}/release-assets"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+
+          for f in "${MATCHES[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Matched path is not a file: $f" >&2
+              exit 1
+            fi
+            cp "$f" "$STAGE_DIR/"
+          done
+
+          (
+            cd "$STAGE_DIR"
+            shasum -a 256 -- * > SHA256SUMS.txt
+            echo "=== Release Checksums ==="
+            cat SHA256SUMS.txt
+            ls -lh
+          )
+
+          echo "stage_dir=$STAGE_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_NAME: ${{ inputs.app_name }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          STAGE_DIR: ${{ steps.assets.outputs.stage_dir }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=( "$STAGE_DIR"/* )
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists — uploading assets with --clobber."
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
+          else
+            FLAGS=(
+              --title "$APP_NAME $RELEASE_TAG"
+              --generate-notes
+            )
+            if [ "$PRERELEASE" = "true" ]; then
+              FLAGS+=( --prerelease )
+            fi
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" "${FLAGS[@]}"
+          fi

@@ -1,0 +1,29 @@
+name: Release Hex
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (defaults to ref name)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: pocket-distro/ops/.github/workflows/reusable-release-macos.yml@main
+    with:
+      app_name: "Hex"
+      build_cmd: |
+        mkdir -p dist
+        cargo build --release --locked
+        # Adjust binary name / bundle step once Hex packaging script is finalized
+        tar -czf "dist/hex-${RELEASE_TAG}-arm64.tar.gz" -C target/release hex
+      artifact_path: "dist/hex-*.tar.gz"
+      tag: ${{ inputs.tag || github.ref_name }}

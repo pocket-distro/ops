@@ -1,0 +1,30 @@
+name: Release Skyfall
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (defaults to ref name)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: pocket-distro/ops/.github/workflows/reusable-release-macos.yml@main
+    with:
+      app_name: "Skyfall"
+      build_cmd: |
+        mkdir -p dist
+        cd swift && swift build -c release
+        BIN_DIR="$(swift build -c release --show-bin-path)"
+        cd ..
+        tar -czf "dist/skyfall-${RELEASE_TAG}-arm64.tar.gz" -C "$BIN_DIR" .
+      artifact_path: "dist/skyfall-*.tar.gz"
+      tag: ${{ inputs.tag || github.ref_name }}
